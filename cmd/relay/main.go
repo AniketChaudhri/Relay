@@ -26,16 +26,18 @@ func (s envSource) Get(host string) (string, error) {
 }
 
 func newProxy(target *url.URL, creds CredentialSource) *httputil.ReverseProxy {
-	key, err := creds.Get("")
-	if err != nil {
-		key = ""
-	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			key, err := creds.Get(pr.Out.URL.Host)
+			if err != nil {
+				key = ""
+				log.Printf("warning: could not get key for proxy %q: %v", pr.Out.URL.Host, err)
+			}
 			pr.Out.Header.Del("Authorization")
-			pr.Out.Header.Set("X-Api-Key", key)
+			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("X-Goog-Api-Key")
+			pr.Out.Header.Set("X-Api-Key", key)
 
 		},
 		FlushInterval: -1,
