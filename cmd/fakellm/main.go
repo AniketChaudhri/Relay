@@ -48,6 +48,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 
+	//print key received
+	fmt.Fprintf(w, "X-Api-Key received in header: %s\n", r.Header.Get("X-Api-Key"))
 	// Nothing has been written yet, so the client sees no bytes at all
 	// during the stall: this delays time to first byte.
 	time.Sleep(stall)
