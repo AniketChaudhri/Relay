@@ -59,6 +59,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.name, e.data)
 		flusher.Flush() // push this event out now instead of buffering
 
+		if r.Context().Err() != nil {
+			log.Println("client went away, stopping:", r.Context().Err())
+			return
+		}
+
 		if i < len(events)-1 { // no pause after the last event
 			time.Sleep(300 * time.Millisecond)
 		}
@@ -67,6 +72,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	http.HandleFunc("/v1/messages", handler)
+	http.HandleFunc("/model/", handler)
 
 	addr := "127.0.0.1:9000"
 	log.Printf("fakellm listening on %s", addr)
