@@ -49,10 +49,16 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 
 	//print key received
-	fmt.Fprintf(w, "X-Api-Key received in header: %s\n", r.Header.Get("X-Api-Key"))
+	log.Printf("received X-Api-Key=%q", r.Header.Get("X-Api-Key"))
+	log.Printf("traceparent=%s", r.Header.Get("traceparent"))
 	// Nothing has been written yet, so the client sees no bytes at all
 	// during the stall: this delays time to first byte.
-	time.Sleep(stall)
+	select {
+	case <-time.After(stall):
+	//	stall finished: fall through to the loop below
+	case <-r.Context().Done():
+		log.Println("cancelled during stall:", r.Context().Err())
+	}
 
 	for i, e := range events {
 		// SSE format: event line, data line, blank line ends the event.
@@ -68,6 +74,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(300 * time.Millisecond)
 		}
 	}
+
 }
 
 func main() {

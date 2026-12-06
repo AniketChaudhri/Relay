@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -41,6 +42,7 @@ type record struct {
 	status    int
 	bytes     int64
 	firstByte time.Time
+	traceID   string
 }
 
 type ctxKey struct{}
@@ -74,6 +76,9 @@ func newProxy(target *url.URL, creds CredentialSource) *httputil.ReverseProxy {
 			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("X-Goog-Api-Key")
 			pr.Out.Header.Set("X-Api-Key", key)
+			if rec, ok := pr.In.Context().Value(ctxKey{}).(*record); ok {
+				pr.Out.Header.Set("traceparent", "00-"+rec.traceID+"-"+randomHex(8)+"-01")
+			}
 
 		},
 		FlushInterval: -1,
@@ -91,18 +96,52 @@ func newProxy(target *url.URL, creds CredentialSource) *httputil.ReverseProxy {
 
 			return nil
 		},
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second, // how long to try connecting before giving up
+				KeepAlive: 30 * time.Second, // check if idle connection is still alive every 30s
+			}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second, // Same as above, not applicable here since its http request
+			ResponseHeaderTimeout: 0,                // No timeout, llm can take time to return value
+			MaxIdleConns:          100,              // most unused connections ready for reuse so next requests skip connection setup
+			MaxIdleConnsPerHost:   100,              // same, but for each upstream
+			IdleConnTimeout:       90 * time.Second, // how long to keep those connections open
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			var id string
+			if rec, ok := r.Context().Value(ctxKey{}).(*record); ok {
+				rec.status = http.StatusBadGateway
+				id = rec.id
+			}
+			slog.Error("upstream failed", "id", id, "err", err)
+			http.Error(w, "relay: upstream unreachable", http.StatusBadGateway)
+		},
 	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, err := rand.Read(b)
+	if err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
 }
 
 func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		//	before
 		rec := &record{}
-		b := make([]byte, 4)
-		rand.Read(b)
-		id := hex.EncodeToString(b)
-		rec.id = id
+		rec.id = randomHex(4)
 		rec.start = time.Now()
+
+		trace := r.Header.Get("traceparent")
+		traceParts := strings.Split(trace, "-")
+		if len(traceParts) == 4 && len(traceParts[1]) == 32 {
+			rec.traceID = traceParts[1]
+		} else {
+			rec.traceID = randomHex(16)
+		}
 
 		var m struct {
 			Model string `json:"model"`
@@ -124,12 +163,16 @@ func withLogging(next http.Handler) http.Handler {
 			rec.model = m.Model
 		}
 
-		slog.Info("Request received", "id", rec.id, "method", r.Method, "path", r.URL.Path)
+		slog.Info("Request received", "id", rec.id, "method", r.Method, "path", r.URL.Path, "trace_id", rec.traceID)
 		ctx := context.WithValue(r.Context(), ctxKey{}, rec)
 		next.ServeHTTP(w, r.WithContext(ctx))
 
 		//	after
-		slog.Info("Request processed", "id", rec.id, "status", rec.status, "method", r.Method, "path", r.URL.Path, "model", rec.model, "bytes", rec.bytes, "ttfb", rec.firstByte.Sub(rec.start), "total", time.Since(rec.start))
+		var ttfb time.Duration
+		if !rec.firstByte.IsZero() {
+			ttfb = rec.firstByte.Sub(rec.start)
+		}
+		slog.Info("Request processed", "id", rec.id, "status", rec.status, "method", r.Method, "path", r.URL.Path, "model", rec.model, "bytes", rec.bytes, "ttfb", ttfb, "total", time.Since(rec.start), "trace_id", rec.traceID)
 	})
 }
 
@@ -150,7 +193,12 @@ func main() {
 
 	proxy := newProxy(target, env)
 
-	http.Handle("/", withLogging(proxy))
+	srv := &http.Server{
+		Addr:              "127.0.0.1:8080",
+		Handler:           withLogging(proxy),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
-	log.Fatal(http.ListenAndServe("127.0.0.1:8080", nil))
+	log.Fatal(srv.ListenAndServe())
 }
