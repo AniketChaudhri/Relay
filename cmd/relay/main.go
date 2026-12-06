@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -176,6 +178,48 @@ func withLogging(next http.Handler) http.Handler {
 	})
 }
 
+// checkProxyAuth reports whether a Proxy-Authorization header carries the
+// right token. Every malformed or wrong header returns false at the first
+// problem, so the check fails closed.
+func checkProxyAuth(h, token string) bool {
+	enc, ok := strings.CutPrefix(h, "Basic ")
+	if !ok {
+		return false // missing header, or a scheme other than Basic
+	}
+	raw, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil {
+		return false // not valid base64
+	}
+	_, pass, ok := strings.Cut(string(raw), ":")
+	if !ok {
+		return false // no "user:password" separator
+	}
+	// Constant time, so response timing reveals nothing about the token.
+	return subtle.ConstantTimeCompare([]byte(pass), []byte(token)) == 1
+}
+
+func handleConnect(w http.ResponseWriter, r *http.Request, token string) {
+	if !checkProxyAuth(r.Header.Get("Proxy-Authorization"), token) {
+		slog.Warn("proxy auth failed", "remote", r.RemoteAddr)
+		w.Header().Set("Proxy-Authenticate", "Basic realm=\"relay\"")
+		http.Error(w, "unauthorized", http.StatusProxyAuthRequired)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		slog.Error("hijack failed", "err", err)
+		return // after a failed Hijack, w may be unusable: just return
+	}
+	defer conn.Close()
+	conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+}
+
 func main() {
 	target, err := url.Parse("http://127.0.0.1:9000")
 	if err != nil {
@@ -191,11 +235,25 @@ func main() {
 		log.Fatal(err)
 	}
 
+	relayToken := envSource{varName: "RELAY_PROXY_TOKEN"}
+	token, err := relayToken.Get("")
+	if err != nil {
+		log.Fatalf("relay proxy token: %v", err)
+	}
+
 	proxy := newProxy(target, env)
+	logged := withLogging(proxy)
+	root := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			handleConnect(w, r, token)
+			return
+		}
+		logged.ServeHTTP(w, r)
+	}
 
 	srv := &http.Server{
 		Addr:              "127.0.0.1:8080",
-		Handler:           withLogging(proxy),
+		Handler:           http.HandlerFunc(root),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

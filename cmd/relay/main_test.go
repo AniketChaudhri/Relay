@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -63,4 +64,30 @@ func TestStripAndInject(t *testing.T) {
 		})
 	}
 
+}
+
+func TestCheckProxyAuth(t *testing.T) {
+	const token = "lab-token"
+	basic := func(s string) string { return "Basic " + base64.StdEncoding.EncodeToString([]byte(s)) }
+
+	cases := []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{"no header", "", false},
+		{"other scheme", "Bearer lab-token", false},
+		{"bad base64", "Basic !!!not-base64!!!", false},
+		{"no colon", basic("relaylab-token"), false},
+		{"wrong password", basic("relay:WRONG"), false},
+		{"empty password", basic("relay:"), false},
+		{"right password", basic("relay:lab-token"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkProxyAuth(tc.header, token); got != tc.want {
+				t.Errorf("checkProxyAuth(%q) = %v, want %v", tc.header, got, tc.want)
+			}
+		})
+	}
 }
