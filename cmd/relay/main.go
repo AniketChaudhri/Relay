@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -198,7 +199,7 @@ func checkProxyAuth(h, token string) bool {
 	return subtle.ConstantTimeCompare([]byte(pass), []byte(token)) == 1
 }
 
-func handleConnect(w http.ResponseWriter, r *http.Request, token string) {
+func handleConnect(w http.ResponseWriter, r *http.Request, token string, ca *certAuthority, next http.Handler) {
 	if !checkProxyAuth(r.Header.Get("Proxy-Authorization"), token) {
 		slog.Warn("proxy auth failed", "remote", r.RemoteAddr)
 		w.Header().Set("Proxy-Authenticate", "Basic realm=\"relay\"")
@@ -216,8 +217,47 @@ func handleConnect(w http.ResponseWriter, r *http.Request, token string) {
 		slog.Error("hijack failed", "err", err)
 		return // after a failed Hijack, w may be unusable: just return
 	}
-	defer conn.Close()
-	conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	// We own conn now. Close it on every failure below; on success the
+	// inner server takes ownership and closes it when the client is done.
+	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		conn.Close()
+		return
+	}
+
+	// From here on, the bytes on conn are TLS. Relay plays the TLS server,
+	// choosing a certificate for whatever hostname the client asks for.
+	tlsConn := tls.Server(conn, &tls.Config{
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return ca.leafFor(hello.ServerName) // ServerName = the SNI, e.g. "localhost"
+		},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		slog.Warn("TLS handshake failed", "remote", r.RemoteAddr, "host", r.Host, "err", err)
+		tlsConn.Close()
+		return
+	}
+	slog.Info("TLS tunnel up", "remote", r.RemoteAddr, "host", r.Host)
+
+	// Serve the decrypted requests with the same handler as plain requests:
+	// strip/inject, logging and traceparent all apply inside the tunnel.
+	inner := &http.Server{
+		Handler:           next,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	inner.Serve(&oneConnListener{conn: tlsConn}) // returns at once; the conn keeps being served
+}
+
+// newRoot sends CONNECT (HTTPS_PROXY clients) into the tunnel and every
+// other request (plain HTTP) straight to the logged proxy.
+func newRoot(token string, ca *certAuthority, logged http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			handleConnect(w, r, token, ca, logged)
+			return
+		}
+		logged.ServeHTTP(w, r)
+	})
 }
 
 func main() {
@@ -243,17 +283,19 @@ func main() {
 
 	proxy := newProxy(target, env)
 	logged := withLogging(proxy)
-	root := func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect {
-			handleConnect(w, r, token)
-			return
-		}
-		logged.ServeHTTP(w, r)
+
+	ca, err := newCA()
+	if err != nil {
+		log.Fatal(err)
 	}
+	if err := ca.writePEM("ca.pem"); err != nil {
+		log.Fatal(err)
+	}
+	slog.Info("CA ready", "cert", "ca.pem")
 
 	srv := &http.Server{
 		Addr:              "127.0.0.1:8080",
-		Handler:           http.HandlerFunc(root),
+		Handler:           newRoot(token, ca, logged),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
